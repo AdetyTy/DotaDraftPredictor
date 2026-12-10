@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-11T00:49:14",
+  "created_at": "2026-12-11T02:02:34",
   "csv": "herald.csv",
-  "fetched": 1000,
+  "fetched": 300,
   "fingerprint": {
     "allow_unknown_region": false,
     "include_turbo": false,
@@ -21,47 +21,47 @@
     "with_picks": true
   },
   "finished": "interrupted",
-  "lanes_ok": 1,
-  "less_than": 9133531054,
-  "pages": 10,
+  "lanes_ok": 16,
+  "less_than": 9095946517,
+  "pages": 3,
   "parse_failed": 0,
   "parse_requested": 0,
   "patch_counts": {
-    "7.41": 52
+    "7.41": 38
   },
   "picks_bad": 0,
-  "picks_ok": 52,
+  "picks_ok": 38,
   "rank": "herald",
   "region_counts": {
-    "AUSTRIA": 1,
-    "EUROPE": 18,
-    "STOCKHOLM": 26,
-    "WARSAW": 7
+    "AUSTRIA": 5,
+    "EUROPE": 1,
+    "STOCKHOLM": 29,
+    "WARSAW": 3
   },
-  "scanned": 996,
+  "scanned": 300,
   "skip_counts": {
-    "duration": 2,
-    "foreign_region": 24,
-    "leaver": 8,
-    "turbo": 378,
-    "unknown_region": 49,
-    "unranked": 472
+    "duration": 1,
+    "foreign_region": 20,
+    "leaver": 6,
+    "turbo": 138,
+    "unknown_region": 14,
+    "unranked": 64
   },
-  "stats_ok": 52,
+  "stats_ok": 38,
   "target": 20000,
   "unknown_clusters": {
-    "190": 11,
+    "129": 1,
+    "190": 1,
     "378": 2,
-    "436": 3,
-    "441": 4,
-    "442": 4,
-    "443": 4,
-    "444": 1,
-    "445": 1,
-    "447": 1
+    "436": 1,
+    "441": 1,
+    "442": 2,
+    "443": 1,
+    "445": 2,
+    "447": 3
   },
-  "updated_at": "2026-12-11T00:50:46",
+  "updated_at": "2026-12-11T02:04:36",
   "version": 1,
   "wait_sec": 0.0,
-  "written": 52
+  "written": 38
 }

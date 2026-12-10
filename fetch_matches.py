@@ -11,7 +11,14 @@ Divine, Immortal) собирает последние N матчей (по ум�
 
 Берутся только матчи последних двух патчей (по умолчанию 7.41 и 7.40).
 Патч определяется по start_time матча (через /api/constants/patch), матчи
-старше самого раннего из выбранных патчей отбрасываются.
+старше самого раннего из выбранных патчей отбрасываются. Матчи новее самого
+нового из выбранных патчей (например, вышедшего 7.42) тоже отбрасываются:
+верхней границей служит start_time следующего за ним патча.
+
+Чтобы не пролистывать тысячи матчей более нового патча, сбор на свежем старте
+сразу переводится на начало нужного патча: find_patch_boundary() бинарным
+поиском по match_id находит первый матч с start_time < верхней границы и
+подставляет его в less_than_match_id.
 
 Валидные матчи
 --------------
@@ -185,7 +192,7 @@ PICK_COUNT = 10                   # в матче 5x5 ровно 10 пиков �
 
 # Резервные значения start_time патчей (если /constants/patch недоступен).
 # Значения получены из https://api.opendota.com/api/constants/patch
-PATCH_FALLBACK = {"7.40": 1765846240, "7.41": 1774313459}
+PATCH_FALLBACK = {"7.40": 1765846240, "7.41": 1774313459, "7.42": 1795037287}
 
 # --- Регионы ----------------------------------------------------------------
 # Маппинг cluster -> region_id взят из odota/dotaconstants build/cluster.json,
@@ -487,7 +494,15 @@ def api_get_json(session, url, params=None, headers=None, timeout=REQUEST_TIMEOU
 
 
 def fetch_patch_starts(session, headers, patch_names):
-    """Список (имя патча, start_epoch), отсортированный от нового к старому."""
+    """Патчи для сбора и верхняя граница по времени начала матча.
+
+    Возвращает (patch_starts, upper_bound):
+        patch_starts — список (имя патча, start_epoch) от нового к старому;
+        upper_bound  — start_time ближайшего патча, который новее самого нового
+                       из запрошенных, или None, если новее запрошенных патчей
+                       ещё нет. Матчи с start_time >= upper_bound относятся к
+                       более новому патчу и должны отбрасываться.
+    """
     data, err = api_get_json(session, PATCHES_URL, headers=headers)
     mapping = {}
     if isinstance(data, list):
@@ -514,15 +529,102 @@ def fetch_patch_starts(session, headers, patch_names):
         else:
             print(f"  ! патч {name} не найден в /constants/patch — пропускаю")
     result.sort(key=lambda item: item[1], reverse=True)
-    return result
+    if not result:
+        return result, None
+
+    # Верхняя граница: ближайший патч, который новее самого нового из выбранных.
+    # /constants/patch отдаёт все патчи, поэтому матчи из нового патча (например,
+    # 7.42) не будут ошибочно приписаны к последнему собираемому (7.41).
+    newest_requested = result[0][1]
+    newer_starts = [epoch for epoch in mapping.values()
+                    if epoch > newest_requested]
+    upper_bound = min(newer_starts) if newer_starts else None
+    return result, upper_bound
 
 
-def resolve_patch(patch_starts, start_time):
-    """Определяет патч матча по времени начала (или None, если он слишком старый)."""
+def resolve_patch(patch_starts, start_time, upper_bound=None):
+    """Определяет патч матча по времени начала.
+
+    Возвращает None, если матч старше самого старого из выбранных патчей или
+    новее самого нового (start_time >= upper_bound — патч, который не собираем).
+    """
+    if upper_bound is not None and start_time >= upper_bound:
+        return None
     for name, start in patch_starts:      # от нового патча к старому
         if start_time >= start:
             return name
     return None
+
+
+def find_patch_boundary(session, headers, min_rank, max_rank, upper_bound,
+                        delay=REQUEST_DELAY):
+    """Бинарный поиск match_id, с которого начинается собираемый патч.
+
+    upper_bound — start_time патча, который новее всех собираемых (например,
+    7.42, когда собираем 7.41). /publicMatches отдаёт матчи от новых к старым,
+    поэтому без этой функции пришлось бы постранично пролистать тысячи матчей
+    нового патча, прежде чем дойти до нужного.
+
+    Функция находит match_id самого свежего матча с start_time < upper_bound и
+    возвращает его — это значение можно передать в less_than_match_id, чтобы
+    сразу начать с нужного патча (курсор включает сам граничный матч, т.к.
+    пагинация идёт строго по match_id < less_than_match_id).
+
+    Возвращает None, если границы нет (все доступные матчи уже в нужном патче)
+    или если определить её не удалось — тогда сбор идёт обычным образом.
+    """
+    params = {"min_rank": min_rank, "max_rank": max_rank}
+    page, _err = api_get_json(session, PUBLIC_MATCHES_URL, params=params,
+                              headers=headers)
+    time.sleep(delay)
+    if not page:
+        return None
+    newest = page[0]
+    if (newest.get("start_time") or 0) < upper_bound:
+        return None      # даже самый свежий матч уже в нужном патче
+
+    high = newest.get("match_id") or 0      # заведомо новый патч
+    low = 0
+    for _ in range(64):                      # ~log2(10^10) шагов с запасом
+        if high - low <= PAGE_SIZE:
+            break
+        mid = (low + high) // 2
+        probe, _err = api_get_json(
+            session, PUBLIC_MATCHES_URL,
+            params={"min_rank": min_rank, "max_rank": max_rank,
+                    "less_than_match_id": mid},
+            headers=headers)
+        time.sleep(delay)
+        if not probe:
+            low = mid            # страница пуста — граница ниже mid
+            continue
+        if (probe[0].get("start_time") or 0) >= upper_bound:
+            high = mid           # вся страница ещё в новом патче
+        elif (probe[-1].get("start_time") or 0) < upper_bound:
+            low = mid            # вся страница уже в собираемом патче
+        else:
+            # граница внутри страницы: первый матч с start_time < upper_bound
+            for match in probe:
+                if (match.get("start_time") or 0) < upper_bound:
+                    return match.get("match_id")
+            return probe[-1].get("match_id")
+
+    # линейный добой от high вниз до первого матча собираемого патча
+    less_than = high
+    for _ in range(200):
+        probe, _err = api_get_json(
+            session, PUBLIC_MATCHES_URL,
+            params={"min_rank": min_rank, "max_rank": max_rank,
+                    "less_than_match_id": less_than},
+            headers=headers)
+        time.sleep(delay)
+        if not probe:
+            return less_than
+        for match in probe:
+            if (match.get("start_time") or 0) < upper_bound:
+                return match.get("match_id")
+        less_than = probe[-1].get("match_id")
+    return less_than
 
 
 def hero_short_name(raw_name):
@@ -565,16 +667,21 @@ def region_of(cluster):
 
 def match_invalid_reason(match, patch_starts, include_turbo, min_duration,
                          regions, allow_unknown_region=False,
-                         ranked_only=True):
+                         ranked_only=True, upper_bound=None):
     """Локальные проверки валидности матча (без сетевых запросов).
+
+    upper_bound — start_time патча, который новее всех собираемых: матчи с
+    start_time >= upper_bound отбрасываются как «чужие» (новая версия игры).
 
     Возвращает (reason, region, patch):
         reason — None, если матч прошёл проверки, иначе короткая причина;
         region — регион матча (для валидных), patch — патч матча.
     """
     start_time = match.get("start_time") or 0
-    patch = resolve_patch(patch_starts, start_time)
+    patch = resolve_patch(patch_starts, start_time, upper_bound)
     if patch is None:
+        if upper_bound is not None and start_time >= upper_bound:
+            return "newer_patch", None, None   # патч новее собираемых (7.42)
         return "patch", None, None
     if not include_turbo and match.get("game_mode") == TURBO_GAME_MODE:
         return "turbo", None, None
@@ -772,7 +879,8 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
                  min_duration=MIN_DURATION_DEFAULT,
                  regions=VALID_REGIONS_DEFAULT,
                  allow_unknown_region=False, ranked_only=True,
-                 with_picks=True, request_parse=False, fresh=False):
+                 with_picks=True, request_parse=False, fresh=False,
+                 upper_bound=None):
     """Собирает `target` последних валидных матчей одного рейтинга в CSV.
 
     Прогресс хранится рядом с csv в <rank>.state.json: курсор пагинации
@@ -780,6 +888,9 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
     (written). Повторный запуск продолжает с того же места и дописывает новые
     строки в конец csv. fresh=True — начать заново (старые файлы
     переименовываются в *.bak.<timestamp>).
+
+    upper_bound — start_time патча новее всех собираемых; матчи с
+    start_time >= upper_bound в csv не попадают (новая версия игры).
 
     StateMismatch — сохранённое состояние не совместимо с текущим запуском.
     """
@@ -921,6 +1032,22 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
               f"(увеличьте --target, чтобы добрать ещё)")
         persist(finished="target")
 
+    # Свежий старт при наличии верхней границы: пропускаем матчи более нового
+    # патча (например, 7.42), чтобы не листать их тысячи страниц впустую.
+    # Бинарный поиск по match_id сразу переводит курсор на начало нужного патча.
+    if upper_bound is not None and less_than is None and written < target:
+        print("  ищу начало собираемого патча (пропуск более новых матчей)...")
+        boundary_id = find_patch_boundary(
+            session, headers, min_rank, max_rank, upper_bound, delay)
+        if boundary_id is not None:
+            # less_than_match_id возвращает матчи строго с id < курсора,
+            # поэтому +1, чтобы включить сам граничный матч нужного патча.
+            less_than = boundary_id + 1
+            print(f"  старт с match_id {boundary_id} "
+                  f"(более новые матчи пропущены)")
+        else:
+            print("  граница не найдена — начинаю с последних матчей")
+
     written_at_start = written
     started = time.time()
 
@@ -967,7 +1094,8 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
 
                     reason, region, patch = match_invalid_reason(
                         match, patch_starts, include_turbo, min_duration,
-                        regions, allow_unknown_region, ranked_only=ranked_only)
+                        regions, allow_unknown_region, ranked_only=ranked_only,
+                        upper_bound=upper_bound)
                     if reason is not None:
                         skip_counts[reason] += 1
                         if reason == "unknown_region":
@@ -1211,7 +1339,7 @@ def main(argv=None):
     print(f"  задержка : {args.delay} с/запрос")
     print("=" * 72)
 
-    patch_starts = fetch_patch_starts(session, headers, args.patches)
+    patch_starts, upper_bound = fetch_patch_starts(session, headers, args.patches)
     if not patch_starts:
         print("✗ Не удалось определить патчи. Завершаю.")
         return 1
@@ -1219,6 +1347,10 @@ def main(argv=None):
     for name, start in patch_starts:
         print(f"  {name}: {datetime.fromtimestamp(start):%Y-%m-%d %H:%M:%S} "
               f"(epoch {start})")
+    if upper_bound is not None:
+        print(f"  верхняя граница: "
+              f"{datetime.fromtimestamp(upper_bound):%Y-%m-%d %H:%M:%S} "
+              f"(epoch {upper_bound}) — матчи новее отбрасываются")
 
     print("Загружаю список героев...")
     hero_map = load_heroes(session, headers)
@@ -1239,7 +1371,8 @@ def main(argv=None):
                 allow_unknown_region=args.allow_unknown_region,
                 ranked_only=not args.include_unranked,
                 with_picks=not args.no_picks,
-                request_parse=args.request_parse, fresh=args.fresh)
+                request_parse=args.request_parse, fresh=args.fresh,
+                upper_bound=upper_bound)
             summary.append((rank_name, written, fetched, pages, path,
                             patch_counts, skip_counts))
         except StateMismatch as exc:
