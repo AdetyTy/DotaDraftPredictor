@@ -108,6 +108,29 @@ party_size, leaver_status, is_radiant, hero_variant, ability_upgrades_arr)
 * Детали матча запрашиваются только для кандидатов, прошедших дешёвые
   проверки. Пока API недоступен (5xx, таймауты, 429), скрипт ждёт.
 
+Продолжение после прерывания
+----------------------------
+Рядом с каждым csv в той же папке лежит <rank>.state.json — состояние сбора:
+курсор пагинации less_than_match_id, сколько матчей просмотрено (scanned) и
+сколько строк записано в csv (written), накопленная статистика отбраковки и
+отпечаток условий сбора. Строки дописываются в конец csv, состояние
+сохраняется после каждой страницы, поэтому Ctrl+C, обрыв сети или падение
+не теряют прогресс.
+
+Повторный запуск с теми же аргументами продолжает с того же места: матчи,
+уже записанные в csv, повторно не пишутся (их match_id читаются из csv при
+старте), новые строки дописываются в конец файла. Пропущенные матчи нигде не
+хранятся — помнится только их количество (scanned - written), чтобы было
+видно, сколько просмотрено и сколько отброшено по условиям.
+
+Папка --out-dir хранит и csv, и файлы состояния, поэтому можно вести
+несколько независимых сборок: разные папки — разные состояния, продолжать
+можно в любой из них. Если условия сбора изменились (патчи, регионы,
+--min-duration, --include-turbo, --include-unranked, рейтинги, --no-picks)
+или csv обрезан, запуск останавливается с ошибкой: продолжайте в другой
+папке либо начните заново с флагом --fresh (старые файлы переименовываются
+в *.bak.<timestamp>).
+
 Примеры запуска
 ---------------
     python3 fetch_matches.py                        # все рейтинги, 20 000 каждый
@@ -119,6 +142,7 @@ party_size, leaver_status, is_radiant, hero_variant, ability_upgrades_arr)
     python3 fetch_matches.py --no-picks             # без колонок порядка пиков
     python3 fetch_matches.py --request-parse        # просить OpenDota распарсить матчи
     python3 fetch_matches.py --include-unranked     # включить нерейтинговые лобби
+    python3 fetch_matches.py --fresh                # начать сбор заново
     OPENDOTA_API_KEY=xxxx python3 fetch_matches.py  # с ключом API
 """
 
@@ -748,167 +772,326 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
                  min_duration=MIN_DURATION_DEFAULT,
                  regions=VALID_REGIONS_DEFAULT,
                  allow_unknown_region=False, ranked_only=True,
-                 with_picks=True, request_parse=False):
-    """Собирает `target` последних валидных матчей одного рейтинга в CSV."""
+                 with_picks=True, request_parse=False, fresh=False):
+    """Собирает `target` последних валидных матчей одного рейтинга в CSV.
+
+    Прогресс хранится рядом с csv в <rank>.state.json: курсор пагинации
+    (less_than_match_id), сколько матчей просмотрено (scanned) и записано
+    (written). Повторный запуск продолжает с того же места и дописывает новые
+    строки в конец csv. fresh=True — начать заново (старые файлы
+    переименовываются в *.bak.<timestamp>).
+
+    StateMismatch — сохранённое состояние не совместимо с текущим запуском.
+    """
     path = os.path.join(out_dir, f"{rank_name}.csv")
+    state_path = state_path_for(out_dir, rank_name)
     oldest_start = min(start for _, start in patch_starts)
     oldest_name = [n for n, s in patch_starts if s == oldest_start][0]
+    fingerprint = config_fingerprint(
+        min_rank, max_rank, [name for name, _ in patch_starts], include_turbo,
+        min_duration, regions, allow_unknown_region, ranked_only, with_picks)
 
-    seen = set()
-    written = 0
+    if fresh:
+        print(f"  режим --fresh: старые файлы {rank_name} переименовываются")
+        backup_existing(path, state_path)
+
+    state = load_state(state_path)
+    csv_rows, header_ok, csv_ids = count_csv_rows(path, with_picks)
+    fresh_file = not os.path.exists(path) or os.path.getsize(path) == 0
+
+    seen = set(csv_ids)
+    scanned = 0             # сколько матчей просмотрено с самого старта
+    written = csv_rows      # сколько строк уже лежит в csv
     fetched = 0
     pages = 0
     patch_counts = Counter()
     region_counts = Counter()
-    skip_counts = Counter()       # причины отбраковки
-    unknown_clusters = Counter()  # какие неизвестные кластеры встретились
-    picks_ok = 0                  # матчей с полным порядком пиков
-    picks_bad = 0                 # матчей без полного порядка пиков
-    stats_ok = 0                  # матчей со статистикой героев
-    lanes_ok = 0                  # матчей с lane/lane_role (полный разбор реплея)
-    parse_requested = 0           # сколько раз просили OpenDota распарсить
-    parse_failed = 0              # неудачных запросов парсинга
+    skip_counts = Counter()
+    unknown_clusters = Counter()
+    picks_ok = picks_bad = stats_ok = lanes_ok = 0
+    parse_requested = parse_failed = 0
     timings = {"wait_sec": 0.0}
     less_than = None
-    prev_less_than = None
-    started = time.time()
+    resumed = False
+    created_at = None
+
+    if state is not None:
+        saved_written = state.get("written")
+        saved_written = saved_written if isinstance(saved_written, int) else csv_rows
+        problems = []
+        if state.get("fingerprint") != fingerprint:
+            problems.append("условия сбора (патчи/регионы/турбо/мин.длительность/"
+                            "лобби/колонки/рейтинг) отличаются от сохранённых")
+        if state.get("csv") != os.path.basename(path):
+            problems.append(f"состояние относится к {state.get('csv')}")
+        if csv_rows < saved_written:
+            problems.append(f"в csv {csv_rows} строк, а в состоянии "
+                            f"{saved_written} (файл обрезан?)")
+        if problems:
+            raise StateMismatch(
+                f"{os.path.basename(state_path)}: " + "; ".join(problems)
+                + ". Запустите с --fresh (старые файлы будут переименованы) "
+                  "или укажите другую папку --out-dir")
+        if csv_rows and not header_ok:
+            raise StateMismatch(
+                f"{os.path.basename(path)}: заголовок csv не совпадает с текущим "
+                f"набором колонок (--no-picks?). Запустите с --fresh или "
+                f"укажите другую папку --out-dir")
+        resumed = True
+        less_than = state.get("less_than")
+        scanned = int(state.get("scanned") or 0)
+        fetched = int(state.get("fetched") or 0)
+        pages = int(state.get("pages") or 0)
+        patch_counts = Counter(state.get("patch_counts") or {})
+        region_counts = Counter(state.get("region_counts") or {})
+        skip_counts = Counter(state.get("skip_counts") or {})
+        unknown_clusters = Counter(state.get("unknown_clusters") or {})
+        picks_ok = int(state.get("picks_ok") or 0)
+        picks_bad = int(state.get("picks_bad") or 0)
+        stats_ok = int(state.get("stats_ok") or 0)
+        lanes_ok = int(state.get("lanes_ok") or 0)
+        parse_requested = int(state.get("parse_requested") or 0)
+        parse_failed = int(state.get("parse_failed") or 0)
+        timings["wait_sec"] = float(state.get("wait_sec") or 0.0)
+        created_at = state.get("created_at")
+        if csv_rows > saved_written:
+            print(f"  ! состояние отстало от csv ({saved_written} < {csv_rows} "
+                  f"строк) — беру данные из csv")
+    elif csv_rows:
+        if not header_ok:
+            raise StateMismatch(
+                f"{os.path.basename(path)}: заголовок csv не совпадает с "
+                f"текущим набором колонок (--no-picks?), а состояния нет — "
+                f"не могу продолжить. Запустите с --fresh или укажите "
+                f"другую папку --out-dir")
+        print(f"  ! в {os.path.basename(path)} уже {csv_rows} строк, но "
+              f"состояния нет — начну с последней страницы и пропущу "
+              f"уже сохранённые матчи")
+
+    state = {
+        "version": STATE_VERSION,
+        "rank": rank_name,
+        "csv": os.path.basename(path),
+        "target": target,
+        "fingerprint": fingerprint,
+        "created_at": created_at or datetime.now().isoformat(timespec="seconds"),
+        "updated_at": None,
+        "finished": None,
+    }
+
+    def persist(finished=None):
+        """Сохраняет состояние на диск (вызывается после каждой страницы)."""
+        state.update({
+            "target": target,
+            "less_than": less_than,
+            "scanned": scanned,
+            "written": written,
+            "fetched": fetched,
+            "pages": pages,
+            "skip_counts": dict(skip_counts),
+            "patch_counts": dict(patch_counts),
+            "region_counts": dict(region_counts),
+            "unknown_clusters": {str(k): v for k, v in unknown_clusters.items()},
+            "picks_ok": picks_ok,
+            "picks_bad": picks_bad,
+            "stats_ok": stats_ok,
+            "lanes_ok": lanes_ok,
+            "parse_requested": parse_requested,
+            "parse_failed": parse_failed,
+            "wait_sec": timings["wait_sec"],
+            "finished": finished,
+        })
+        try:
+            save_state(state_path, state)
+        except OSError as exc:
+            print(f"  ! состояние {os.path.basename(state_path)} не сохранено: "
+                  f"{exc}")
 
     print(f"\n=== {rank_name} (min_rank={min_rank}, max_rank={max_rank}) "
           f"-> {os.path.basename(path)} ===")
+    if resumed:
+        print(f"  ↺ продолжаю с {os.path.basename(state_path)}: в csv "
+              f"{written} строк, просмотрено {scanned} матчей "
+              f"(отброшено {max(0, scanned - written)}), "
+              f"курсор less_than_match_id={less_than}")
+    persist()
 
-    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+    if written >= target:
+        print(f"  ✔ в csv уже {written} строк — цель {target} достигнута "
+              f"(увеличьте --target, чтобы добрать ещё)")
+        persist(finished="target")
+
+    written_at_start = written
+    started = time.time()
+
+    with open(path, "a", newline="", encoding="utf-8-sig") as fh:
         writer = csv.writer(fh)
-        writer.writerow(build_header(with_picks))
-        fh.flush()
-
-        while written < target:
-            params = {"min_rank": min_rank, "max_rank": max_rank}
-            if less_than is not None:
-                params["less_than_match_id"] = less_than
-
-            data, err = api_get_json(session, PUBLIC_MATCHES_URL,
-                                     params=params, headers=headers)
-            if data is None:
-                print(f"  ! страница не получена после {MAX_RETRIES} попыток "
-                      f"({err}). Завершаю {rank_name}.")
-                break
-            if not data:
-                print("  матчи закончились (пустая страница)")
-                break
-
-            pages += 1
-            fetched += len(data)
-            page_oldest = None
-            candidates = []          # матчи, прошедшие локальные проверки
-
-            for match in data:
-                match_id = match.get("match_id")
-                if match_id in seen:
-                    continue
-                seen.add(match_id)
-
-                start_time = match.get("start_time") or 0
-                if page_oldest is None or start_time < page_oldest:
-                    page_oldest = start_time
-
-                reason, region, patch = match_invalid_reason(
-                    match, patch_starts, include_turbo, min_duration,
-                    regions, allow_unknown_region, ranked_only=ranked_only)
-                if reason is not None:
-                    skip_counts[reason] += 1
-                    if reason == "unknown_region":
-                        unknown_clusters[match.get("cluster")] += 1
-                    continue
-                candidates.append((match, region, patch))
-
-            # Детали матча: точная длительность, регион и leaver_status
-            fatal = False
-            for match, region, patch in candidates:
-                try:
-                    details = fetch_match_details(
-                        session, headers, match.get("match_id"), timings)
-                except FatalApiError as exc:
-                    print(f"  ! детали матчей недоступны ({exc}) — "
-                          f"завершаю {rank_name}; записанные строки сохранены")
-                    fatal = True
-                    break
-
-                if details is None:
-                    skip_counts["no_details"] += 1
-                else:
-                    reason, region = details_invalid_reason(
-                        details, min_duration, regions, allow_unknown_region)
-                    if reason is not None:
-                        skip_counts[reason] += 1
-                    else:
-                        radiant = match.get("radiant_team") or []
-                        dire = match.get("dire_team") or []
-                        stats = extract_hero_stats(details)
-                        writer.writerow(build_row(
-                            match, details, radiant, dire, patch, hero_map,
-                            region, with_picks=with_picks, stats=stats))
-                        if with_picks:
-                            if len(extract_pick_order(
-                                    details, radiant + dire)) == PICK_COUNT:
-                                picks_ok += 1
-                            else:
-                                picks_bad += 1
-                        if stats:
-                            stats_ok += 1
-                        has_lane = any(s.get("lane") or s.get("lane_role")
-                                       for s in stats.values())
-                        if has_lane:
-                            lanes_ok += 1
-                        elif request_parse:
-                            if request_match_parse(session, headers,
-                                                   match.get("match_id")):
-                                parse_requested += 1
-                            else:
-                                parse_failed += 1
-                            time.sleep(delay)
-                        patch_counts[patch] += 1
-                        region_counts[region] += 1
-                        written += 1
-
-                if written >= target:
-                    break
-                time.sleep(delay)        # rate limit на запрос деталей
-
-            if fatal:
-                break
-
+        if fresh_file:
+            writer.writerow(build_header(with_picks))
             fh.flush()
 
-            elapsed = time.time() - started
-            rate = written / elapsed if elapsed > 0 and written else 0
-            eta = (target - written) / rate if rate else 0
-            wait_note = (f"  ожидание API={timings['wait_sec'] / 60:.1f} мин"
-                         if timings["wait_sec"] else "")
-            print(f"  стр.{pages:>4}  получено={fetched:>6}  записано={written:>6}/{target}"
-                  f"  прошло={elapsed / 60:.1f} мин  осталось≈{eta / 60:.1f} мин"
-                  + wait_note)
+        try:
+            while written < target:
+                params = {"min_rank": min_rank, "max_rank": max_rank}
+                if less_than is not None:
+                    params["less_than_match_id"] = less_than
 
-            if written >= target:
-                print(f"  ✔ достигнут лимит {target} матчей")
-                break
+                data, err = api_get_json(session, PUBLIC_MATCHES_URL,
+                                         params=params, headers=headers)
+                if data is None:
+                    print(f"  ! страница не получена после {MAX_RETRIES} попыток "
+                          f"({err}). Завершаю {rank_name}.")
+                    persist(finished="page_error")
+                    break
+                if not data:
+                    print("  матчи закончились (пустая страница)")
+                    persist(finished="no_more_matches")
+                    break
 
-            if page_oldest is not None and page_oldest < oldest_start:
-                when = datetime.fromtimestamp(page_oldest).strftime("%Y-%m-%d %H:%M")
-                print(f"  ✔ дошли до начала патча {oldest_name} ({when}) — "
-                      f"более старые данные не нужны")
-                break
+                pages += 1
+                fetched += len(data)
+                page_oldest = None
+                new_ids = 0
+                candidates = []      # матчи, прошедшие локальные проверки
 
-            prev_less_than = less_than
-            less_than = data[-1].get("match_id")
-            if less_than is None or (prev_less_than is not None
-                                     and less_than >= prev_less_than):
-                print("  ! пагинация не продвигается — останавливаюсь")
-                break
+                for match in data:
+                    start_time = match.get("start_time") or 0
+                    if page_oldest is None or start_time < page_oldest:
+                        page_oldest = start_time
 
-            time.sleep(delay)
+                    match_id = match.get("match_id")
+                    if match_id is None or match_id in seen:
+                        continue
+                    seen.add(match_id)
+                    new_ids += 1
 
-    print(f"  {os.path.basename(path)}: {written} строк по патчам "
-          f"{dict(sorted(patch_counts.items()))}")
+                    reason, region, patch = match_invalid_reason(
+                        match, patch_starts, include_turbo, min_duration,
+                        regions, allow_unknown_region, ranked_only=ranked_only)
+                    if reason is not None:
+                        skip_counts[reason] += 1
+                        if reason == "unknown_region":
+                            unknown_clusters[match.get("cluster")] += 1
+                        continue
+                    candidates.append((match, region, patch))
+                scanned += new_ids
+
+                # Детали матча: точная длительность, регион и leaver_status
+                fatal = False
+                for match, region, patch in candidates:
+                    try:
+                        details = fetch_match_details(
+                            session, headers, match.get("match_id"), timings)
+                    except FatalApiError as exc:
+                        print(f"  ! детали матчей недоступны ({exc}) — "
+                              f"завершаю {rank_name}; записанные строки "
+                              f"сохранены")
+                        fatal = True
+                        break
+
+                    if details is None:
+                        skip_counts["no_details"] += 1
+                    else:
+                        reason, region = details_invalid_reason(
+                            details, min_duration, regions,
+                            allow_unknown_region)
+                        if reason is not None:
+                            skip_counts[reason] += 1
+                        else:
+                            radiant = match.get("radiant_team") or []
+                            dire = match.get("dire_team") or []
+                            stats = extract_hero_stats(details)
+                            writer.writerow(build_row(
+                                match, details, radiant, dire, patch,
+                                hero_map, region, with_picks=with_picks,
+                                stats=stats))
+                            if with_picks:
+                                picks = extract_pick_order(
+                                    details, radiant + dire)
+                                if len(picks) == PICK_COUNT:
+                                    picks_ok += 1
+                                else:
+                                    picks_bad += 1
+                            if stats:
+                                stats_ok += 1
+                            has_lane = any(s.get("lane") or s.get("lane_role")
+                                           for s in stats.values())
+                            if has_lane:
+                                lanes_ok += 1
+                            elif request_parse:
+                                if request_match_parse(
+                                        session, headers,
+                                        match.get("match_id")):
+                                    parse_requested += 1
+                                else:
+                                    parse_failed += 1
+                                time.sleep(delay)
+                            patch_counts[patch] += 1
+                            region_counts[region] += 1
+                            written += 1
+
+                    if written >= target:
+                        break
+                    time.sleep(delay)    # rate limit на запрос деталей
+
+                fh.flush()
+
+                if fatal:
+                    persist(finished="fatal_api_error")
+                    break
+
+                elapsed = time.time() - started
+                session_written = written - written_at_start
+                rate = (session_written / elapsed
+                        if elapsed > 0 and session_written else 0)
+                eta = (target - written) / rate if rate else 0
+                wait_note = (f"  ожидание API={timings['wait_sec'] / 60:.1f} мин"
+                             if timings["wait_sec"] else "")
+                print(f"  стр.{pages:>4}  получено={fetched:>6}  "
+                      f"просмотрено={scanned:>6}  "
+                      f"записано={written:>6}/{target}"
+                      f"  прошло={elapsed / 60:.1f} мин  "
+                      f"осталось≈{eta / 60:.1f} мин" + wait_note)
+
+                if written >= target:
+                    print(f"  ✔ достигнут лимит {target} матчей")
+                    persist(finished="target")
+                    break
+
+                if page_oldest is not None and page_oldest < oldest_start:
+                    when = datetime.fromtimestamp(page_oldest).strftime(
+                        "%Y-%m-%d %H:%M")
+                    print(f"  ✔ дошли до начала патча {oldest_name} ({when}) — "
+                          f"более старые данные не нужны")
+                    persist(finished="patch_boundary")
+                    break
+
+                page_last_id = data[-1].get("match_id")
+                if page_last_id is None or (less_than is not None
+                                            and page_last_id >= less_than):
+                    print("  ! пагинация не продвигается — останавливаюсь")
+                    persist(finished="pagination_stuck")
+                    break
+
+                less_than = page_last_id      # курсор следующей страницы
+                persist()
+                time.sleep(delay)
+        except KeyboardInterrupt:
+            fh.flush()
+            persist(finished="interrupted")
+            raise
+        except BaseException:
+            fh.flush()
+            persist(finished="error")
+            raise
+
+    if state.get("finished") is None:
+        persist(finished="stopped")
+
+    print(f"  {os.path.basename(path)}: {written} строк "
+          f"(до запуска было {csv_rows}); просмотрено {scanned} матчей, "
+          f"отброшено {max(0, scanned - written)}")
+    print(f"  по патчам: {dict(sorted(patch_counts.items()))}")
     if region_counts:
         print(f"  регионы: {dict(sorted(region_counts.items()))}")
     if with_picks:
@@ -926,6 +1109,8 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
     if timings["wait_sec"]:
         print(f"  ожидание восстановления API: "
               f"{timings['wait_sec'] / 60:.1f} мин")
+    print(f"  состояние сохранено: {os.path.basename(state_path)} "
+          f"(finished={state.get('finished')})")
     return written, fetched, pages, path, patch_counts, skip_counts
 
 
@@ -965,6 +1150,11 @@ def parse_args(argv=None):
                         help="для матчей без lane/lane_role просить OpenDota "
                              "распарсить реплей (POST /request/<id>); парсинг "
                              "асинхронный — данные появятся при повторном сборе")
+    parser.add_argument("--fresh", action="store_true",
+                        help="начать сбор заново: старые <rank>.csv и "
+                             "<rank>.state.json переименовываются в "
+                             "*.bak.<timestamp> (по умолчанию сбор "
+                             "продолжается с сохранённого состояния)")
     parser.add_argument("--api-key", default=os.environ.get("OPENDOTA_API_KEY", ""),
                         help="API-ключ OpenDota (или переменная окружения "
                              "OPENDOTA_API_KEY)")
@@ -1049,9 +1239,12 @@ def main(argv=None):
                 allow_unknown_region=args.allow_unknown_region,
                 ranked_only=not args.include_unranked,
                 with_picks=not args.no_picks,
-                request_parse=args.request_parse)
+                request_parse=args.request_parse, fresh=args.fresh)
             summary.append((rank_name, written, fetched, pages, path,
                             patch_counts, skip_counts))
+        except StateMismatch as exc:
+            print(f"  ✗ {rank_name}: {exc}")
+            summary.append((rank_name,) + (None,) * 6)
         except KeyboardInterrupt:
             print("\n⏸ Прервано пользователем — записанные строки уже сохранены.")
             break
