@@ -48,6 +48,12 @@ game_mode, cluster, radiant_team = [hero_id, ...], dire_team = [hero_id, ...].
 Этого хватает для дешёвых проверок (патч, Turbo, состав, герои,
 длительность, регион по cluster).
 
+С флагом --explorer страницы матчей берутся не из /api/publicMatches, а через
+SQL-доступ OpenDota: GET /api/explorer?sql=<query>. Запрос собирается по тем же
+условиям отбора, что и у /publicMatches (рейтинг, курсор match_id, патч по
+start_time, Turbo, lobby_type, длительность, кластеры регионов), поэтому
+отбраковка на клиенте остаётся прежней, но меньше матчей доходит до клиента.
+
 Детали матча (GET /api/matches/<id>) запрашиваются только для кандидатов,
 прошедших дешёвые проверки: оттуда берутся players[].leaver_status,
 точная duration, region, порядок пиков (picks_bans) и статистика героев
@@ -150,6 +156,7 @@ party_size, leaver_status, is_radiant, hero_variant, ability_upgrades_arr)
     python3 fetch_matches.py --request-parse        # просить OpenDota распарсить матчи
     python3 fetch_matches.py --include-unranked     # включить нерейтинговые лобби
     python3 fetch_matches.py --fresh                # начать сбор заново
+    python3 fetch_matches.py --explorer             # страницы через /api/explorer (SQL)
     OPENDOTA_API_KEY=xxxx python3 fetch_matches.py  # с ключом API
 """
 
@@ -170,6 +177,7 @@ PATCHES_URL = f"{BASE_URL}/constants/patch"
 HEROES_URL = f"{BASE_URL}/heroes"
 MATCH_URL = f"{BASE_URL}/matches"          # /matches/<id> — детали матча
 REQUEST_PARSE_URL = f"{BASE_URL}/request"  # POST /request/<id> — очередь парсинга
+EXPLORER_URL = f"{BASE_URL}/explorer"      # /explorer?sql=<query> — SQL-доступ к БД
 
 # --- Параметры сети / rate limit -------------------------------------------
 REQUEST_DELAY = 1.1        # пауза между запросами, сек (~54 req/min < лимита 60)
@@ -491,6 +499,72 @@ def api_get_json(session, url, params=None, headers=None, timeout=REQUEST_TIMEOU
             time.sleep(RETRY_BACKOFF * attempt)  # экспоненциальная пауза
 
     return None, last_error
+
+
+def clusters_for_regions(regions):
+    """Список cluster'ов, относящихся к выбранным регионам (для SQL-фильтра)."""
+    wanted = {r.strip().upper() for r in regions}
+    return sorted(cluster for cluster, region_id in CLUSTER_REGION.items()
+                  if REGION_NAMES.get(region_id, "").upper() in wanted)
+
+
+def build_explorer_sql(min_rank, max_rank, less_than=None, include_turbo=False,
+                       min_duration=0, regions=VALID_REGIONS_DEFAULT,
+                       allow_unknown_region=False, ranked_only=True,
+                       start_from=None, start_before=None, limit=PAGE_SIZE):
+    """SQL-запрос к public_matches для /api/explorer.
+
+    Повторяет условия отбора обычного потока /publicMatches:
+        * avg_rank_tier в диапазоне рейтинга (min_rank..max_rank);
+        * пагинация назад по времени (match_id < less_than);
+        * окно патчей по start_time (start_from <= start_time < start_before);
+        * Turbo исключён (game_mode <> 23), если не include_turbo;
+        * только рейтинговые лобби (lobby_type = 7), если ranked_only;
+        * длительность не меньше min_duration;
+        * кластеры только выбранных регионов (если unknown-кластеры не нужны).
+
+    Возвращает строку SQL (значения подставляются как числа, без параметров,
+    т.к. /api/explorer принимает только готовый текст запроса).
+    """
+    where = [
+        f"avg_rank_tier >= {int(min_rank)}",
+        f"avg_rank_tier <= {int(max_rank)}",
+    ]
+    if less_than is not None:
+        where.append(f"match_id < {int(less_than)}")
+    if start_from is not None:
+        where.append(f"start_time >= {int(start_from)}")
+    if start_before is not None:
+        where.append(f"start_time < {int(start_before)}")
+    if not include_turbo:
+        where.append(f"game_mode <> {TURBO_GAME_MODE}")
+    if ranked_only:
+        where.append(f"lobby_type = {RANKED_LOBBY_TYPE}")
+    if min_duration:
+        where.append(f"duration >= {int(min_duration)}")
+    if regions and not allow_unknown_region:
+        clusters = clusters_for_regions(regions)
+        if clusters:
+            where.append("cluster IN (" + ", ".join(str(c) for c in clusters) + ")")
+
+    return ("SELECT match_id, radiant_win, start_time, duration, game_mode, "
+            "lobby_type, cluster, avg_rank_tier, radiant_team, dire_team "
+            "FROM public_matches WHERE " + " AND ".join(where)
+            + f" ORDER BY match_id DESC LIMIT {int(limit)}")
+
+
+def explorer_query(session, headers, sql):
+    """Строки SELECT через /api/explorer: (rows, None) или (None, error)."""
+    data, err = api_get_json(session, EXPLORER_URL, params={"sql": sql},
+                             headers=headers)
+    if data is None:
+        return None, err
+    if isinstance(data, dict):
+        rows = data.get("rows")
+        if isinstance(rows, list):
+            return rows, None
+        return None, f"explorer: {data.get('error') or 'нет поля rows'}"
+    return None, "explorer: неожиданный ответ"
 
 
 def fetch_patch_starts(session, headers, patch_names):
@@ -880,7 +954,7 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
                  regions=VALID_REGIONS_DEFAULT,
                  allow_unknown_region=False, ranked_only=True,
                  with_picks=True, request_parse=False, fresh=False,
-                 upper_bound=None):
+                 upper_bound=None, use_explorer=False):
     """Собирает `target` последних валидных матчей одного рейтинга в CSV.
 
     Прогресс хранится рядом с csv в <rank>.state.json: курсор пагинации
@@ -891,6 +965,10 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
 
     upper_bound — start_time патча новее всех собираемых; матчи с
     start_time >= upper_bound в csv не попадают (новая версия игры).
+
+    use_explorer=True — страницы берутся через /api/explorer (SQL): в запрос
+    сразу подставляются рейтинг, курсор match_id, окно патчей, Turbo,
+    lobby_type, минимальная длительность и кластеры выбранных регионов.
 
     StateMismatch — сохранённое состояние не совместимо с текущим запуском.
     """
@@ -1036,17 +1114,21 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
     # патча (например, 7.42), чтобы не листать их тысячи страниц впустую.
     # Бинарный поиск по match_id сразу переводит курсор на начало нужного патча.
     if upper_bound is not None and less_than is None and written < target:
-        print("  ищу начало собираемого патча (пропуск более новых матчей)...")
-        boundary_id = find_patch_boundary(
-            session, headers, min_rank, max_rank, upper_bound, delay)
-        if boundary_id is not None:
-            # less_than_match_id возвращает матчи строго с id < курсора,
-            # поэтому +1, чтобы включить сам граничный матч нужного патча.
-            less_than = boundary_id + 1
-            print(f"  старт с match_id {boundary_id} "
-                  f"(более новые матчи пропущены)")
+        if use_explorer:
+            print("  окно патча учитывается в SQL (start_time < границы) — "
+                  "бинарный поиск границы не нужен")
         else:
-            print("  граница не найдена — начинаю с последних матчей")
+            print("  ищу начало собираемого патча (пропуск более новых матчей)...")
+            boundary_id = find_patch_boundary(
+                session, headers, min_rank, max_rank, upper_bound, delay)
+            if boundary_id is not None:
+                # less_than_match_id возвращает матчи строго с id < курсора,
+                # поэтому +1, чтобы включить сам граничный матч нужного патча.
+                less_than = boundary_id + 1
+                print(f"  старт с match_id {boundary_id} "
+                      f"(более новые матчи пропущены)")
+            else:
+                print("  граница не найдена — начинаю с последних матчей")
 
     written_at_start = written
     started = time.time()
@@ -1059,12 +1141,24 @@ def collect_rank(session, headers, rank_name, min_rank, max_rank, target,
 
         try:
             while written < target:
-                params = {"min_rank": min_rank, "max_rank": max_rank}
-                if less_than is not None:
-                    params["less_than_match_id"] = less_than
+                if use_explorer:
+                    sql = build_explorer_sql(
+                        min_rank, max_rank, less_than,
+                        include_turbo=include_turbo,
+                        min_duration=min_duration, regions=regions,
+                        allow_unknown_region=allow_unknown_region,
+                        ranked_only=ranked_only,
+                        start_from=oldest_start, start_before=upper_bound)
+                    if pages == 0:
+                        print(f"  SQL: {sql}")
+                    data, err = explorer_query(session, headers, sql)
+                else:
+                    params = {"min_rank": min_rank, "max_rank": max_rank}
+                    if less_than is not None:
+                        params["less_than_match_id"] = less_than
 
-                data, err = api_get_json(session, PUBLIC_MATCHES_URL,
-                                         params=params, headers=headers)
+                    data, err = api_get_json(session, PUBLIC_MATCHES_URL,
+                                             params=params, headers=headers)
                 if data is None:
                     print(f"  ! страница не получена после {MAX_RETRIES} попыток "
                           f"({err}). Завершаю {rank_name}.")
@@ -1283,6 +1377,10 @@ def parse_args(argv=None):
                              "<rank>.state.json переименовываются в "
                              "*.bak.<timestamp> (по умолчанию сбор "
                              "продолжается с сохранённого состояния)")
+    parser.add_argument("--explorer", action="store_true",
+                        help="брать страницы матчей через /api/explorer (SQL) "
+                             "вместо /api/publicMatches; условия отбора "
+                             "подставляются в SQL-запрос")
     parser.add_argument("--api-key", default=os.environ.get("OPENDOTA_API_KEY", ""),
                         help="API-ключ OpenDota (или переменная окружения "
                              "OPENDOTA_API_KEY)")
@@ -1313,6 +1411,9 @@ def main(argv=None):
 
     print("=" * 72)
     print("OpenDota: выгрузка последних матчей по рейтингам")
+    print(f"  источник : "
+          + ("/api/explorer (SQL по public_matches) — --explorer"
+             if args.explorer else "/api/publicMatches"))
     print(f"  рейтинги : {', '.join(args.ranks)}")
     print(f"  цель     : {args.target} матчей на рейтинг")
     print(f"  патчи    : {', '.join(args.patches)}")
@@ -1372,7 +1473,7 @@ def main(argv=None):
                 ranked_only=not args.include_unranked,
                 with_picks=not args.no_picks,
                 request_parse=args.request_parse, fresh=args.fresh,
-                upper_bound=upper_bound)
+                upper_bound=upper_bound, use_explorer=args.explorer)
             summary.append((rank_name, written, fetched, pages, path,
                             patch_counts, skip_counts))
         except StateMismatch as exc:
